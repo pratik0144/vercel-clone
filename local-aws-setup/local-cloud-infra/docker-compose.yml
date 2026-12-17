@@ -1,0 +1,192 @@
+name: local-cloud-infra
+
+networks:
+  local-cloud-net:
+    name: local-cloud-net
+    driver: bridge
+
+volumes:
+  seaweedfs-data:
+  elasticmq-data:
+  redis-data:
+  redisinsight-data:
+  postgres-data:
+
+x-worker-base: &worker-base
+  build:
+    context: .
+    dockerfile: Dockerfile.worker
+  image: local-cloud-worker:latest
+  working_dir: /workspace
+  command: ["sleep", "infinity"]
+  cpus: "1.0"
+  mem_limit: 2g
+  networks:
+    - local-cloud-net
+  restart: unless-stopped
+
+services:
+  # ---------------------------------------------------------------------------
+  # 1. Object Storage (AWS S3 / Cloudflare R2 equivalent) - SeaweedFS
+  # ---------------------------------------------------------------------------
+  seaweedfs:
+    image: chrislusf/seaweedfs:latest
+    container_name: seaweedfs
+    ports:
+      - "127.0.0.1:8333:8333"   # S3-compatible API
+      - "127.0.0.1:23646:23646" # SeaweedFS Admin UI (Buckets, Users, Files)
+      - "127.0.0.1:8888:8888"   # Filer UI
+      - "127.0.0.1:9333:9333"   # Master UI
+    environment:
+      - AWS_ACCESS_KEY_ID=localadmin
+      - AWS_SECRET_ACCESS_KEY=localsecret123
+      - S3_BUCKET=deployments
+    volumes:
+      - seaweedfs-data:/data
+    networks:
+      - local-cloud-net
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8333/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # 2. Message Queue (AWS SQS equivalent) - ElasticMQ + ElasticMQ UI
+  # ---------------------------------------------------------------------------
+  elasticmq:
+    image: softwaremill/elasticmq-native:latest
+    container_name: elasticmq
+    ports:
+      - "127.0.0.1:9324:9324" # SQS-compatible REST API
+    volumes:
+      - ./elasticmq.conf:/opt/elasticmq.conf:ro
+      - elasticmq-data:/data
+    networks:
+      - local-cloud-net
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:9324/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    restart: unless-stopped
+
+  elasticmq-ui:
+    image: softwaremill/elasticmq-ui:latest
+    container_name: elasticmq-ui
+    ports:
+      - "127.0.0.1:9325:3000"
+    environment:
+      - SQS_ENDPOINT=http://elasticmq:9324
+    depends_on:
+      elasticmq:
+        condition: service_healthy
+    networks:
+      - local-cloud-net
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # 3. Compute / Build Sandboxes (AWS EC2 Worker Nodes equivalent)
+  # ---------------------------------------------------------------------------
+  ec2-worker-1:
+    <<: *worker-base
+    container_name: ec2-worker-1
+
+  ec2-worker-2:
+    <<: *worker-base
+    container_name: ec2-worker-2
+
+  ec2-worker-3:
+    <<: *worker-base
+    container_name: ec2-worker-3
+
+  # ---------------------------------------------------------------------------
+  # 4. In-Memory Cache & Pub/Sub (AWS ElastiCache equivalent) - Redis + Insight
+  # ---------------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    container_name: redis
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    volumes:
+      - redis-data:/data
+    networks:
+      - local-cloud-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+
+  redisinsight:
+    image: redis/redisinsight:latest
+    container_name: redisinsight
+    ports:
+      - "127.0.0.1:5540:5540"
+    volumes:
+      - redisinsight-data:/data
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - local-cloud-net
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # 5. Relational Database (AWS RDS equivalent) - PostgreSQL + Adminer
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    container_name: postgres
+    ports:
+      # Host 5432 is in use by local Homebrew postgresql@18; mapped to 5433 on host
+      - "127.0.0.1:5433:5432"
+    environment:
+      - POSTGRES_USER=cloudadmin
+      - POSTGRES_PASSWORD=cloudpass
+      - POSTGRES_DB=cloud_local
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks:
+      - local-cloud-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cloudadmin -d cloud_local"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+
+  adminer:
+    image: adminer:latest
+    container_name: adminer
+    ports:
+      - "127.0.0.1:8081:8080"
+    environment:
+      - ADMINER_DEFAULT_SERVER=postgres
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - local-cloud-net
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # 6. Centralized Log Viewer (AWS CloudWatch Logs equivalent) - Dozzle
+  # ---------------------------------------------------------------------------
+  dozzle:
+    image: amir20/dozzle:latest
+    container_name: dozzle
+    ports:
+      - "127.0.0.1:9999:8080"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - local-cloud-net
+    restart: unless-stopped
